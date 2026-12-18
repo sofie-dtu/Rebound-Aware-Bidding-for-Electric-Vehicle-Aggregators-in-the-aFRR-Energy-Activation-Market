@@ -2,7 +2,7 @@
 import matplotlib as mpl
 from matplotlib import font_manager
 
-font_path = None
+font_path = "/Users/sofiedavidsen/Library/Fonts/LMRoman10-Regular.otf"
 font_manager.fontManager.addfont(font_path)
 lmroman = font_manager.FontProperties(fname=font_path)
 
