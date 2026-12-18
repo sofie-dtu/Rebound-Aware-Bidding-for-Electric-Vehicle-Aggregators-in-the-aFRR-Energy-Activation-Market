@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import RobustScaler
 
-from visualization import (
+from src.visualization import (
     plot_forecast_features,
     plot_raw_days_multi,
     plot_all_days_on_ax,
@@ -48,8 +48,8 @@ def get_data(zone):
 
     EAM = pd.read_csv(os.path.join(base, f"EAM/EAM_clean_{zone}.csv"))
     IMB = pd.read_csv(os.path.join(base, f"Imbalance/Imbalance_clean_{zone}.csv"))
-    CONS = pd.read_csv(os.path.join(base, "Consumption/Consumption_agg_15min.csv"))
-    CONS_per_box = pd.read_csv(os.path.join(base, "Consumption/Consumption_perBox_15min.csv"), sep=",")
+    CONS = pd.read_csv(os.path.join(base, "Consumption/Consumption_agg_15min_true.csv"))
+    CONS_per_box = pd.read_csv(os.path.join(base, "Consumption/Consumption_perBox_15min_true.csv"), sep=",")
     SPOT = pd.read_csv(os.path.join(base, f"SpotPrice/SpotPrice_clean_{zone}.csv"))
 
     W = pd.read_csv(os.path.join(base, "Weather/Weather_clean.csv"))
@@ -122,6 +122,16 @@ def load_and_prepare_data():
         "charger_per_box": CONS_per_box,
         "t_min": t_min,
     }
+
+
+_DATA_CACHE = {}
+
+
+def _load_cached():
+    """load_and_prepare_data() once per process (the data is read-only)."""
+    if "data" not in _DATA_CACHE:
+        _DATA_CACHE["data"] = load_and_prepare_data()
+    return _DATA_CACHE["data"]
 
 
 # =========================================================
@@ -317,6 +327,7 @@ def get_similar_days_for_forecast(
     drop_outliers_cons=True,
     outlier_n_mad=3.0,
     cons_zero_cap=0.25,
+    selection="similar",
 ):
     """
     Select the k historical days most similar to forecast_day, using only the
@@ -344,6 +355,11 @@ def get_similar_days_for_forecast(
     season_window_price, season_window_cons : int or None
         If set, restrict candidates to +/- this many days-of-year around the
         forecast day (wraps around the year-end).
+    selection : {"similar", "recent"}
+        "similar" (default) uses the KNN analogue selection described above.
+        "recent" is the naive benchmark: the k most recent complete days before
+        the forecast day, for both prices and consumption, regardless of day
+        type. The zero-heavy consumption guard is applied in both cases.
 
     Returns
     -------
@@ -406,15 +422,20 @@ def get_similar_days_for_forecast(
     price_query.update({f"Wind_t{i:02d}": wind_vals[i] for i in range(N_STEPS)})
     price_query.update(dow=dow, is_weekend=is_weekend, month=month)
 
-    price_mask = _candidate_mask(price_profiles, forecast_day,
-                                 match_daytype=match_daytype_price,
-                                 season_window=season_window_price)
-    similar_price_days, X_price = _knn_days(price_profiles, price_features, price_query,
-                                            k_neighbors, candidate_mask=price_mask,
-                                            drop_outliers=drop_outliers_price,
-                                            outlier_n_mad=outlier_n_mad)
-    print(f"  price: {price_mask.sum()} candidate days "
-          f"({'same day-type' if match_daytype_price else 'all day-types'})")
+    if selection == "recent":
+        similar_price_days = price_profiles.index[price_profiles.index < forecast_day][-k_neighbors:]
+        X_price = None
+        print(f"  price: {len(similar_price_days)} most recent days")
+    else:
+        price_mask = _candidate_mask(price_profiles, forecast_day,
+                                     match_daytype=match_daytype_price,
+                                     season_window=season_window_price)
+        similar_price_days, X_price = _knn_days(price_profiles, price_features, price_query,
+                                                k_neighbors, candidate_mask=price_mask,
+                                                drop_outliers=drop_outliers_price,
+                                                outlier_n_mad=outlier_n_mad)
+        print(f"  price: {price_mask.sum()} candidate days "
+              f"({'same day-type' if match_daytype_price else 'all day-types'})")
 
     # --- 4) CONSUMPTION selection: KNN on temperature + calendar ---
     cons_profiles = pd.concat([cons_profiles, temp_profiles], axis=1).dropna()
@@ -428,13 +449,18 @@ def get_similar_days_for_forecast(
     cons_query = {f"Temp_t{i:02d}": temp_vals[i] for i in range(N_STEPS)}
     cons_query.update(dow=dow, is_weekend=is_weekend, month=month)
 
-    cons_mask = _candidate_mask(cons_profiles, forecast_day,
-                                match_daytype=match_daytype_cons,
-                                season_window=season_window_cons)
-    similar_cons_days, X_cons = _knn_days(cons_profiles, cons_features, cons_query,
-                                          k_neighbors, candidate_mask=cons_mask,
-                                          drop_outliers=drop_outliers_cons,
-                                          outlier_n_mad=outlier_n_mad)
+    if selection == "recent":
+        similar_cons_days = cons_profiles.index[cons_profiles.index < forecast_day][-k_neighbors:]
+        X_cons = None
+        cons_mask = np.ones(len(similar_cons_days), dtype=bool)
+    else:
+        cons_mask = _candidate_mask(cons_profiles, forecast_day,
+                                    match_daytype=match_daytype_cons,
+                                    season_window=season_window_cons)
+        similar_cons_days, X_cons = _knn_days(cons_profiles, cons_features, cons_query,
+                                              k_neighbors, candidate_mask=cons_mask,
+                                              drop_outliers=drop_outliers_cons,
+                                              outlier_n_mad=outlier_n_mad)
 
     # Targeted guard for the model: drop any selected day whose consumption
     # profile has an outlying fraction of zero quarters. Such a day caps every
@@ -445,8 +471,11 @@ def get_similar_days_for_forecast(
             similar_cons_days, cons_profiles, outlier_n_mad=outlier_n_mad,
             abs_zero_cap=cons_zero_cap)
 
-    print(f"  consumption: {cons_mask.sum()} candidate days "
-          f"({'same day-type' if match_daytype_cons else 'all day-types'})")
+    if selection == "recent":
+        print(f"  consumption: {len(similar_cons_days)} most recent days kept")
+    else:
+        print(f"  consumption: {cons_mask.sum()} candidate days "
+              f"({'same day-type' if match_daytype_cons else 'all day-types'})")
 
     return (similar_price_days, similar_cons_days, price_profiles, cons_profiles,
             X_price, X_cons, spot_vals, temp_vals, wind_vals)
@@ -545,6 +574,7 @@ def run_pipeline(
     drop_outliers_cons=True,
     outlier_n_mad=3.0,
     cons_zero_cap=0.25,
+    selection="similar",
 ):
     """
     Full scenario-generation pipeline for one target day.
@@ -570,6 +600,8 @@ def run_pipeline(
         separate runs.
     make_plots : bool
         If True, draw the diagnostic figures.
+    selection : {"similar", "recent"}
+        Scenario-day selection; see get_similar_days_for_forecast.
 
     Returns
     -------
@@ -577,7 +609,7 @@ def run_pipeline(
     inputs. Pass it to scenarios.build_scenarios(...) to assemble the IS/OOS set
     without touching disk.
     """
-    data = load_and_prepare_data()
+    data = _load_cached()
     EAM_price_DK1 = data["EAM"]
     imbalance_DK1 = data["imbalance"]
     df_charger = data["charger"]
@@ -599,6 +631,7 @@ def run_pipeline(
         drop_outliers_cons=drop_outliers_cons,
         outlier_n_mad=outlier_n_mad,
         cons_zero_cap=cons_zero_cap,
+        selection=selection,
     )
 
     if make_plots:
