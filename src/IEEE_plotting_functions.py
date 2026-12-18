@@ -11,9 +11,40 @@ import scienceplots
 SINGLE_COL = 3.5    # one-column figure
 DOUBLE_COL = 7.16   # two-column figure / full-width figure
 
-# ── Aspect ratios 
+# ── Aspect ratios
 # Classic "golden ratio"-ish height for a single panel
 ASPECT = 0.75
+
+# ── Fixed panel geometry for the single-column paper figures (inches) ────────
+# new_fig(..., fixed=True) gives every panel exactly this size and every saved
+# PDF exactly FIX_FIG_W width, independent of legend size or label width.
+# Since LaTeX scales each PDF to \columnwidth, all such figures then show the
+# same panel size and the same font size in the paper.
+FIX_AX_W   = 2.75    # panel width
+FIX_AX_H   = 0.93    # panel height (multi-panel figures)
+FIX_LEFT   = 0.62    # room for (two-line) y-labels and tick labels
+FIX_FIG_W  = 3.45    # saved PDF width = FIX_LEFT + FIX_AX_W + right margin
+FIX_GAP    = 0.06    # vertical gap between panels sharing the x-axis
+_FIX_PAD_T = 1.0     # temporary canvas margins (cropped away when saving)
+_FIX_PAD_B = 2.2
+
+# ── Okabe-Ito palette (colour-blind safe), used by every paper figure ────────
+# Okabe & Ito (2008), "Color Universal Design". Yellow is kept for completeness
+# but avoided for lines on the light-grey axes background (low contrast).
+OKABE_ITO = {
+    "black":          "#000000",
+    "orange":         "#E69F00",
+    "sky_blue":       "#56B4E9",
+    "bluish_green":   "#009E73",
+    "yellow":         "#F0E442",
+    "blue":           "#0072B2",
+    "vermillion":     "#D55E00",
+    "reddish_purple": "#CC79A7",
+}
+# Default order for categorical series (e.g. one line per day).
+OKABE_ITO_CYCLE = [OKABE_ITO[k] for k in
+                   ("blue", "orange", "bluish_green", "vermillion",
+                    "reddish_purple", "sky_blue", "black")]
 
 
 class IEEE:
@@ -80,6 +111,9 @@ def apply_ieee_style(usetex=None):
         "legend.fontsize"    : IEEE.fontsize_small,
         "legend.title_fontsize": IEEE.fontsize_small,
         "figure.titlesize"   : IEEE.fontsize,
+
+        # --- Colours: Okabe-Ito as the default cycle ---
+        "axes.prop_cycle"    : mpl.cycler(color=OKABE_ITO_CYCLE),
 
         # --- Lines & markers ---
         "lines.linewidth"    : IEEE.linewidth,
@@ -172,9 +206,17 @@ def new_fig(
     sharex: bool = False,
     sharey: bool = False,
     r: float = 1.0,
+    fixed: bool = False,
+    ax_h: float | None = None,
+    gap: float | None = None,
 ):
     if columns not in ("single", "double"):
         raise ValueError("columns must be 'single' or 'double'")
+
+    if fixed:
+        return _new_fixed_fig(n_row, sharex, sharey,
+                              FIX_AX_H if ax_h is None else ax_h,
+                              FIX_GAP if gap is None else gap)
  
     fig_w = SINGLE_COL * r if columns == "single" else DOUBLE_COL * r
     ax_box_w = fig_w / n_col
@@ -205,8 +247,42 @@ def new_fig(
     return fig, axes_out
  
  
+def _new_fixed_fig(n_row, sharex, sharey, ax_h, gap):
+    """Single-column figure with n_row stacked panels of fixed size (inches).
+
+    The canvas gets generous temporary margins so legends and rotated tick
+    labels outside the panels never push the panels around; save_fig crops
+    the result to FIX_FIG_W wide and tight in height.
+    """
+    H = _FIX_PAD_T + n_row * ax_h + (n_row - 1) * gap + _FIX_PAD_B
+    W = FIX_FIG_W
+    fig, axes = plt.subplots(nrows=n_row, ncols=1, figsize=(W, H),
+                             sharex=sharex, sharey=sharey)
+    axes_list = np.atleast_1d(axes)
+    for i, ax in enumerate(axes_list):
+        top = _FIX_PAD_T + i * (ax_h + gap)            # inches from the top
+        ax.set_position([FIX_LEFT / W, 1 - (top + ax_h) / H, FIX_AX_W / W, ax_h / H])
+    fig._ieee_fixed = True
+    return fig, axes
+
+
 # ── Save helper 
 def save_fig(fig: plt.Figure, columns: str, path: str, **kwargs) -> None:
+    if getattr(fig, "_ieee_fixed", False):
+        # Fixed panels: crop tight in height, but always exactly FIX_FIG_W wide
+        # starting at x = 0, so every figure is scaled identically in LaTeX.
+        from matplotlib.transforms import Bbox
+        fig.align_ylabels()   # stacked panels: y-labels in one vertical line
+        fig.canvas.draw()
+        tb = fig.get_tightbbox(fig.canvas.get_renderer())
+        if tb.x0 < -1e-3 or tb.x1 > FIX_FIG_W + 1e-3:
+            print(f"Warning: {path} content spans x = {tb.x0:.2f}..{tb.x1:.2f} in, "
+                  f"outside the fixed width 0..{FIX_FIG_W} in (will be clipped).")
+        pad = IEEE.pad_inches
+        bbox = Bbox([[0, tb.y0 - pad], [FIX_FIG_W, tb.y1 + pad]])
+        fig.savefig(path, bbox_inches=bbox, **kwargs)
+        print(f"Saved → {path}")
+        return
     ax_aspect = getattr(fig, "_ieee_ax_aspect", None)
     ax_box_w  = getattr(fig, "_ieee_ax_box_w",  None)
     r         = getattr(fig, "_ieee_r",          1.0)  # ← read r (default 1 for back-compat)
