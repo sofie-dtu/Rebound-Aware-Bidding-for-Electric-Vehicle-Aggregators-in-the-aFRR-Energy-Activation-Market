@@ -14,17 +14,18 @@ import matplotlib.patches as mpatches
 import matplotlib.lines as mlines
 from matplotlib.legend_handler import HandlerTuple
 
-from IEEE_plotting_functions import new_fig, save_fig, IEEE
+from src.IEEE_plotting_functions import new_fig, save_fig, IEEE, OKABE_ITO as OI
 
-# ── Paper colour palette ──────────────────────────────────────────────────────
-C_CONS     = "#2166ac"   # blue       – activation (fill + cumulative line)
-C_ACT      = "#f4a582"   # pale orange – rebound (fill + cumulative line)
-C_EAM      = "#1a9641"   # green      – EAM price / activation revenue
-C_IMB      = "#e884e6"   # pink        – imbalance price / rebound cost / backlog
-C_BID      = "#762a83"   # purple     – committed bid
-C_CUM      = "#4d4d4d"   # dark grey  – cumulative profit line
-C_SPOT     = "#74add1"   # light blue – spot price
-C_GAIN     = "#4dac26"   # green      – spot opportunity gain
+# ── Paper colour palette (Okabe-Ito, see IEEE_plotting_functions.OKABE_ITO) ───
+# One meaning per colour across all paper figures.
+C_CONS     = OI["blue"]            # blue          – fleet load / activation
+C_ACT      = OI["vermillion"]          # orange        – rebound
+C_EAM      = OI["blue"]    # bluish green  – EAM price / activation revenue
+C_IMB      = OI["vermillion"]      # vermillion    – imbalance price / rebound cost / backlog
+C_BID      = OI["black"]  # reddish purple – committed bid
+C_CUM      = "#4d4d4d"             # dark grey     – cumulative profit line, window markers
+C_SPOT     = OI["sky_blue"]        # sky blue      – day-ahead (spot) price
+C_GAIN     = OI["bluish_green"]    # bluish green  – spot opportunity gain
 
 # ── Consumption-plot line colours (neutral, never blue/orange) ────────────────
 C_BASE     = "#444444"   # dark grey dashed  – baseline load
@@ -113,9 +114,8 @@ def plot_results(
     # ======================================================================
     if show_bids:
         # -------- Plot 1: Capacity + Consumption --------
-        # Height matches the combined agg-per-second + cumulative figure
-        # (n_row=2 default → aspect=0.75*2=1.5 for a single-panel figure).
-        fig, ax = new_fig("single", aspect=0.75)
+        # One fixed-size panel, the same size as each subplot of the other figures.
+        fig, ax = new_fig("single", fixed=True)   # one panel, same size as the subplots
 
         ax.fill_between(x_q, CONS_p10, CONS_p90, color=C_CONS, alpha=0.10,
                         label="Scenarios (p10--p90)")
@@ -133,7 +133,7 @@ def plot_results(
         ax.set_xlim(0, max(x_q))
         style_time_axis(ax)
         draw_windows(ax, WINDOWS)
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, frameon=False)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.33), ncol=2, frameon=False)
 
         save_fig(fig, "single", "fig_bid_capacity.pdf")
         plt.show()
@@ -141,7 +141,7 @@ def plot_results(
         # -------- Plot 2: Prices (zoomed + full) — half the height --------
         # aspect=0.375 with n_row=2 gives total height = 3.5*0.375*2 ≈ 2.625"
         # which is half of the default two-row figure height (5.25").
-        fig, (ax_zoom, ax_full) = new_fig("single", n_row=2, sharex=True, aspect=0.44)
+        fig, (ax_zoom, ax_full) = new_fig("single", n_row=2, sharex=True, fixed=True)
 
         x_s = np.arange(EAM_real.shape[0]) / 3600.0
 
@@ -346,7 +346,7 @@ def plot_results(
         cum_act = np.cumsum(E_real)
         cum_reb = np.cumsum(E_reb)
 
-        fig, (ax_top, ax_bot) = new_fig("single", n_row=2, sharex=True, aspect=0.44)
+        fig, (ax_top, ax_bot) = new_fig("single", n_row=2, sharex=True, fixed=True)
 
         # ── Top panel: per-second power ──
         ax_top.plot(x_s_hours, base_s,      color=C_BASE,     lw=IEEE.linewidth_thin,
@@ -366,8 +366,10 @@ def plot_results(
         # ── Bottom panel: cumulative energy ──
         ax_bot.plot(x_q, cum_act, color=C_CONS, label="Activation")
         ax_bot.plot(x_q, cum_reb, color=C_ACT,  label="Rebound")
+        # Hatched like "unrecovered rebound" in the monthly figure (same meaning).
         ax_bot.fill_between(x_q, cum_act, cum_reb, where=cum_reb < cum_act,
-                            color=C_IMB, alpha=0.25, label="Unrecovered backlog")
+                            facecolor="none", edgecolor="0.25", hatch="//////", lw=0,
+                            label="Unrecovered backlog")
 
         ax_bot.set_xlabel("Hour of day")
         ax_bot.set_ylabel("MWh")
@@ -437,3 +439,114 @@ def check_violations(results, consumption_scenarios_out, w_real, P_MAX, N_charge
 
     return violations
 # %%
+
+
+#%%
+# =============================================================================
+# Monthly in-sample / out-of-sample performance (monthly_analysis.py)
+# =============================================================================
+def plot_monthly(results, fname="fig_monthly.pdf", q_lo=20, q_hi=80, show=True):
+    """
+    Two-panel monthly figure.
+
+    Top:    cumulative net profit. In-sample (IS) cases are shown as the
+            cumulative daily median with a shaded band from the cumulative daily
+            P20 to P80 (scenario sets differ by day, so no path-wise quantiles
+            exist). Out-of-sample (OOS) cases: rebound-aware (solid) and
+            no-rebound model (dashed), for similar- and recent-day scenarios,
+            plus the perfect-foresight oracle (black).
+    Bottom: DAILY (not cumulative) grouped bars for the similar-day OOS
+            cases (rebound-aware, no rebound) and the oracle. Bar height =
+            delivered activation; hatched part = unrecovered rebound at the
+            window ends; open segment on top = undeliverable activation.
+            Day d spans [d-1, d]; its bars are centred at d - 0.5.
+
+    results : list of per-day dicts from monthly_analysis.run_day.
+    show : if False, the figure is only saved (the caller displays it).
+    """
+    # x = 0 is the start of 1 Dec; day d ends at x = d, so curves start at 0.
+    x = np.arange(0, len(results) + 1)
+    C_SIM, C_REC, C_OR = OI["blue"], OI["vermillion"], OI["black"]
+
+    def cum(key, metric):
+        return np.concatenate([[0.0], np.cumsum([r[key][metric] for r in results])])
+
+    def daily(key, metric):
+        return np.array([r[key][metric] for r in results])
+
+    def cum_q(tag, metric, q):
+        return np.concatenate([[0.0], np.cumsum(
+            [np.percentile(r[f"{tag}_IS"][metric], q) for r in results])])
+
+    oos = [  # (key, color, linestyle, label)
+        ("sim_aware", C_SIM, "-",  "OOS, similar days"),
+        ("rec_aware", C_REC, "-",  "OOS, recent days"),
+        ("sim_noreb", C_SIM, "--", "OOS no rebound, similar"),
+        ("rec_noreb", C_REC, "--", "OOS no rebound, recent"),
+        ("oracle",    C_OR,  "-",  "Oracle"),
+    ]
+
+    fig, (ax_p, ax_e) = new_fig("single", n_row=2, sharex=True, fixed=True)
+
+    # --- Top: cumulative profit ---
+    for tag, color, label in (("sim", C_SIM, "IS, similar days"),
+                              ("rec", C_REC, "IS, recent days")):
+        ax_p.fill_between(x, cum_q(tag, "profit", q_lo), cum_q(tag, "profit", q_hi),
+                          color=color, alpha=0.15, lw=0)
+        ax_p.plot(x, cum_q(tag, "profit", 50), ":", color=color, lw=IEEE.linewidth,
+                  label=label + rf" (P50, P{q_lo}–P{q_hi})")
+    for key, color, ls, label in oos:
+        ax_p.plot(x, cum(key, "profit"), ls, color=color, lw=IEEE.linewidth, label=label)
+    ax_p.set_ylabel("Cum. profit\n[k€]")
+    ax_p.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v / 1000:g}"))
+
+    # --- Bottom: daily grouped bars (similar-day cases + oracle) ---
+    # Day d spans [d-1, d] on the x-axis, so its bars are centred at d - 0.5.
+    # Bar height = delivered activation; hatched part = unrecovered rebound at
+    # the window ends; open segment on top = undeliverable activation.
+    bars = [  # (key, facecolor, short legend label)
+        ("sim_aware", C_SIM,          "Similar"),
+        ("sim_noreb", OI["sky_blue"], "No rebound"),
+        ("oracle",    "0.3",          "Oracle"),
+    ]
+    xc = x[1:] - 0.5
+    bw = 0.28
+    for i, (key, fc, _) in enumerate(bars):
+        xb = xc + (i - 1) * bw
+        act, unrec, undel = daily(key, "E_act"), daily(key, "unrecovered"), daily(key, "undeliverable")
+        ax_e.bar(xb, act, bw, color=fc, lw=0)
+        ax_e.bar(xb, np.minimum(unrec, act), bw, facecolor="none", edgecolor="black",
+                 hatch="//////", lw=0)
+        ax_e.bar(xb, undel, bw, bottom=act, facecolor="white", edgecolor=fc, lw=0.6)
+    ax_e.set_ylabel("Daily energy\n[MWh]")
+    ax_e.set_xlabel("Day of December 2025")
+    # Every day labelled, rotated like the hour axes of the other figures.
+    ax_e.set_xticks(xc)
+    ax_e.set_xticklabels([f"{int(v + 0.5)}" for v in xc], rotation=90, ha="center")
+    ax_e.tick_params(axis="x", which="minor", bottom=False)
+    ax_e.set_xlim(0, max(x[-1], 1))
+    ax_e.set_ylim(0, ax_e.get_ylim()[1] * 1.55)   # room for the legend
+
+    # Legends: profit cases below the figure; bar cases + segments in the panel.
+    h, l = ax_p.get_legend_handles_labels()
+    bar_handles = [mpatches.Patch(color=fc, label=lab) for _, fc, lab in bars] + [
+        mpatches.Patch(facecolor="white", edgecolor="black", hatch="//////", lw=0.4,
+                       label="Unrecovered"),
+        mpatches.Patch(facecolor="white", edgecolor="0.3", lw=0.6,
+                       label="Undeliverable"),
+    ]
+    bar_leg = ax_e.legend(handles=bar_handles, loc="upper left", ncol=3, frameon=False,
+                          handlelength=1.0, columnspacing=0.8, handletextpad=0.4,
+                          borderaxespad=0.2)
+    ax_e.add_artist(bar_leg)           # inside the panel
+    # Below the figure, centred on the saved PDF width (wider than the panel).
+    from src.IEEE_plotting_functions import FIX_LEFT, FIX_AX_W, FIX_FIG_W
+    x_mid = (FIX_FIG_W / 2 - FIX_LEFT) / FIX_AX_W
+    ax_e.legend(h, l, loc="upper center", bbox_to_anchor=(x_mid, -0.36),
+                ncol=2, frameon=False, handlelength=1.6, columnspacing=0.8,
+                handletextpad=0.4)
+
+    save_fig(fig, "single", fname)
+    if show:
+        plt.show()
+    return fig
