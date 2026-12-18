@@ -4,9 +4,9 @@ Code accompanying the paper **"Rebound-Aware Bidding for Electric Vehicle Aggreg
 by Sofie Davidsen, Torine R. Herstad, and Jalal Kazempour
 (Technical University of Denmark, 2026).
 
-The repository implements a **stochastic receding-horizon bidding model** for an aggregator of EV
-chargers participating in the Nordic aFRR **energy activation market (EAM)**, together with the
-**similar-day scenario generation**, a **synthetic charging-data generator**, and the sensitivity
+The repository implements a stochastic receding-horizon bidding model for an aggregator of EV
+chargers participating in the Nordic aFRR **energy activation market (EAM), together with the
+similar-day scenario generation, a synthetic charging-data generator, and the sensitivity
 analyses reported in the paper.
 
 📄 Paper: *TODO: DOI / arXiv link*
@@ -15,7 +15,7 @@ analyses reported in the paper.
 
 ## Data and reproducibility
 
-**Only the EV charging data is confidential. The market and weather data is public and is included
+**The EV charging data used in the paper is confidential. The market and weather data is public and is included
 in this repository.**
 
 | Input | | Resolution | In this repo |
@@ -32,7 +32,7 @@ generates a synthetic fleet with the structure and resolution the model requires
 date range of the market data shipped here.
 
 Because the market side is the real market and only the fleet is substituted, a run here reproduces
-the **modelling workflow and the qualitative behaviour**, not the paper's numbers:
+the modelling workflow and the qualitative behaviour, not the paper's numbers:
 
 | Carries over | Does not carry over |
 |---|---|
@@ -131,10 +131,10 @@ search has real signal to match on, and writes the two consumption files.
 
 **Time structure.** The operating day is 96 quarter-hours (MTUs), grouped into *flexibility
 windows*; all rebound energy must be recovered before the end of its window. At decision step `q_k`
-the model considers the remaining quarters of the window but **commits only the bid for `q_k`**,
+the model considers the remaining quarters of the window but commits only the bid for `q_k`,
 then observes the realization, updates the rebound backlog, and rolls forward.
 
-Activation is settled at **1-second resolution** against the realized EAM price. This is why the EAM
+Activation is settled at 1-second resolution against the realized EAM price. This is why the EAM
 arrays carry 86 400 values per day while every other series carries 96.
 
 ---
