@@ -63,6 +63,8 @@ def _assemble(EAM_samples, imbalance_samples, consumption_samples,
     print(f"Fixed OOS pairs: {len(pairs_out)}")
 
     def stack(pairs):
+        if len(pairs) == 0:   # no held-out pairs requested (W_out = 0)
+            return None, None, None
         EAM = np.stack([EAM_samples[:, i] for (i, j) in pairs], axis=1)
         IMB = np.stack([imbalance_samples[:, i] for (i, j) in pairs], axis=1)
         CONS = np.stack([consumption_samples[:, j] for (i, j) in pairs], axis=1)
@@ -104,7 +106,8 @@ def build_scenarios(EAM_samples, imbalance_samples, consumption_samples,
         Per-box consumption bank (already scaled). Scenarios whose aggregated
         profile is more than max_zero_fraction zeros are filtered out here.
     seed, W_out : int
-        Reproducible OOS pair selection.
+        Reproducible OOS pair selection. W_out = 0 keeps every pair in-sample
+        (the OOS arrays are then None).
     actuals : dict or None
         Optional target-day actuals (keys SPOT_actual/EAM_actual/IMB_actual/
         CONS_actual) passed straight through into the returned dict.
