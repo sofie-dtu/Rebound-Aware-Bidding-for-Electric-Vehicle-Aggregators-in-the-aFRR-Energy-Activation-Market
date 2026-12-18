@@ -5,7 +5,7 @@ by Sofie Davidsen, Torine R. Herstad, and Jalal Kazempour
 (Technical University of Denmark, 2026).
 
 The repository implements a stochastic receding-horizon bidding model for an aggregator of EV
-chargers participating in the Nordic aFRR **energy activation market (EAM), together with the
+chargers participating in the Nordic aFRR energy activation market (EAM), together with the
 similar-day scenario generation, a synthetic charging-data generator, and the sensitivity
 analyses reported in the paper.
 
