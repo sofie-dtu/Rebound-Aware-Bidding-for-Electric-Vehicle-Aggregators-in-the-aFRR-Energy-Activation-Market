@@ -10,13 +10,16 @@ Both run every out-of-sample realization for each setting, aggregate the
 results (mean +/- std), and draw single-column IEEE summary figures.
 """
 
+import os
+import pickle
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from bidding_model import run_fleet_model
-from funcitons1 import plot_results
-from IEEE_plotting_functions import new_fig, save_fig
+from src.bidding_model import run_fleet_model
+from src.funcitons1 import plot_results
+from src.IEEE_plotting_functions import new_fig, save_fig, IEEE, OKABE_ITO as OI, OKABE_ITO_CYCLE
 
 
 def plot_sensitivity_summary(df, x, x_label):
@@ -40,20 +43,20 @@ def plot_sensitivity_summary(df, x, x_label):
     # Top plot: Profit
     ax_profit.fill_between(df[x], df["profit_mean"] - df["profit_std"],
                            df["profit_mean"] + df["profit_std"],
-                           alpha=0.2, color="tab:green")
-    ax_profit.plot(df[x], df["profit_mean"], "o-", color="tab:green", label="Profit")
+                           alpha=0.2, color=OI["bluish_green"])
+    ax_profit.plot(df[x], df["profit_mean"], "o-", color=OI["bluish_green"], label="Profit")
     ax_profit.set_ylabel("Profit [€]")
     ax_profit.legend(loc="best")
     
     # Bottom plot: Activation + rebound (both on same axes)
     ax_energy.fill_between(df[x], df["activation_mean"] - df["activation_std"],
                            df["activation_mean"] + df["activation_std"],
-                           alpha=0.2, color="tab:blue")
-    ax_energy.plot(df[x], df["activation_mean"], "o-", color="tab:blue", label="Activation")
+                           alpha=0.2, color=OI["blue"])
+    ax_energy.plot(df[x], df["activation_mean"], "o-", color=OI["blue"], label="Activation")
     ax_energy.fill_between(df[x], df["rebound_mean"] - df["rebound_std"],
                            df["rebound_mean"] + df["rebound_std"],
-                           alpha=0.2, color="tab:orange")
-    ax_energy.plot(df[x], df["rebound_mean"], "s--", color="tab:orange", label="Rebound")
+                           alpha=0.2, color=OI["orange"])
+    ax_energy.plot(df[x], df["rebound_mean"], "s--", color=OI["orange"], label="Rebound")
     ax_energy.set_xlabel(x_label)
     ax_energy.set_ylabel("Energy [MWh]")
     ax_energy.legend(loc="best")
@@ -62,19 +65,19 @@ def plot_sensitivity_summary(df, x, x_label):
     plt.show()
 
     # 3) Violations
-    _band_plot("viol_frac_mean", "viol_frac_std", "tab:red",
+    _band_plot("viol_frac_mean", "viol_frac_std", OI["vermillion"],
                "Violation Fraction [%]", "fig_sensitivity_violations.pdf")
 
     # 4) Runtime
     if "runtime_mean" in df.columns:
-        _band_plot("runtime_mean", "runtime_std", "tab:purple",
+        _band_plot("runtime_mean", "runtime_std", OI["reddish_purple"],
                    "Runtime [min]", "fig_sensitivity_runtime.pdf")
     else:
         print("Warning: runtime_mean not found in df -- runtime not plotted.")
 
     # 5) Average backlog across windows
     if "backlog_avg_mean" in df.columns:
-        _band_plot("backlog_avg_mean", "backlog_avg_std", "tab:blue",
+        _band_plot("backlog_avg_mean", "backlog_avg_std", OI["blue"],
                    "Average backlog [MWh]", "fig_sensitivity_backlog_avg.pdf")
 
 
@@ -83,7 +86,8 @@ def plot_sensitivity_multiday(param_values, per_day_records, day_labels, param_n
     Draw one line per day for a multi-day sensitivity sweep.
 
     per_day_records[i][j] = KPI dict for param_values[i], day j.
-    A thick black mean line is added on top of the per-day lines.
+    If the records hold IS_unrec (see add_in_sample_risk), the in-sample mean
+    unrecovered rebound is drawn as the risk measure.
     """
     label_map = {
         "alpha": r"$\alpha$",
@@ -92,7 +96,10 @@ def plot_sensitivity_multiday(param_values, per_day_records, day_labels, param_n
     }
     x_label = label_map.get(param_name, param_name)
     n_days = len(day_labels)
-    colors = plt.cm.tab10(np.linspace(0, 0.9, n_days))
+    colors = [OKABE_ITO_CYCLE[j % len(OKABE_ITO_CYCLE)] for j in range(n_days)]
+    # Wrap the legend into rows so it never exceeds the single-column width
+    # (otherwise bbox_inches="tight" widens the saved figure).
+    legend_ncol = min(n_days, 3)
 
     def _extract(metric):
         return np.array([[per_day_records[i][j][metric] for j in range(n_days)]
@@ -100,26 +107,53 @@ def plot_sensitivity_multiday(param_values, per_day_records, day_labels, param_n
 
     profit     = _extract("profit")
     activation = _extract("activation")
-    rebound    = _extract("rebound")
     viol       = _extract("viol_frac")
+    unrec_oos  = _extract("unrecovered")
+    has_is = all("IS_unrec" in per_day_records[i][j]
+                 for i in range(len(param_values)) for j in range(n_days))
+    unrec_is = _extract("IS_unrec") if has_is else None
 
-    # --- Combined: Profit (top) + Activation/Rebound (bottom) ---
-    fig, (ax_p, ax_e) = new_fig("single", n_row=2, sharex=True, aspect=0.44)
+    # --- Profit change, activated energy and unrecovered rebound ---
+    # Profit is shown as the change relative to the smallest parameter value,
+    # so days with very different profit levels share one readable axis.
+    # Unrecovered rebound is the risk measure: the in-sample mean (committed
+    # bids settled on every in-sample scenario) as a line, the realized day
+    # as open markers.
+    fig, (ax_p, ax_e, ax_u) = new_fig("single", n_row=3, sharex=True, fixed=True)
 
+    d_profit = profit - profit[0]
     day_handles = []
     for j, (label, color) in enumerate(zip(day_labels, colors)):
-        h, = ax_p.plot(param_values, profit[:, j],     "o-", color=color, linewidth=1)
-        ax_e.plot(param_values, activation[:, j], "o-", color=color, linewidth=1)
-        ax_e.plot(param_values, rebound[:, j],    "s--", color=color, linewidth=1)
+        h, = ax_p.plot(param_values, d_profit[:, j], "o-", color=color, lw=IEEE.linewidth)
+        ax_e.plot(param_values, activation[:, j], "o-", color=color, lw=IEEE.linewidth)
+        if has_is:
+            ax_u.plot(param_values, unrec_is[:, j], "o-", color=color, lw=IEEE.linewidth)
+        ax_u.plot(param_values, unrec_oos[:, j], "o", mfc="white", mec=color,
+                  mew=0.9, ls="none")
         day_handles.append((h, label))
 
-    ax_p.set_ylabel("Profit [€]")
-    ax_e.set_xlabel(x_label)
-    ax_e.set_ylabel("Energy [MWh]")
+    ax_p.axhline(0, color="0.6", lw=0.6, zorder=0)
+    ax_p.set_ylabel(r"$\Delta$ profit [€]")
+    ax_e.set_ylabel("Activated\n[MWh]")
+    ax_u.set_ylabel("Unrecovered\n[MWh]")
+    ax_u.set_xlabel(x_label)
+    ax_e.set_ylim(bottom=0)
+    u_max = max(unrec_oos.max(), unrec_is.max() if has_is else 0.0)
+    ax_u.set_ylim(0, 1.4 * u_max)   # headroom for the line-style legend
+    for ax in (ax_p, ax_e, ax_u):
+        ax.set_xticks(param_values)
+
+    if has_is:
+        from matplotlib.lines import Line2D
+        style_h = [Line2D([], [], color="0.3", marker="o", lw=IEEE.linewidth),
+                   Line2D([], [], color="0.3", marker="o", mfc="white", ls="none")]
+        ax_u.legend(style_h, ["In-sample mean", "Realized day"], loc="upper center",
+                    ncol=2, frameon=False)
 
     handles, labels = zip(*day_handles)
-    ax_e.legend(handles, labels, loc="upper center",
-                bbox_to_anchor=(0.5, -0.30), ncol=n_days, frameon=False)
+    ax_p.legend(handles, labels, loc="lower center",
+                bbox_to_anchor=(0.5, 1.0), ncol=legend_ncol,
+                frameon=False, handlelength=1.2, columnspacing=0.8)
 
     save_fig(fig, "single", "fig_sensitivity_multiday_profit_energy.pdf")
     plt.show()
@@ -128,13 +162,13 @@ def plot_sensitivity_multiday(param_values, per_day_records, day_labels, param_n
     fig_v, ax_v = new_fig("single")
     viol_handles = []
     for j, (label, color) in enumerate(zip(day_labels, colors)):
-        h, = ax_v.plot(param_values, viol[:, j], "o-", color=color, linewidth=1)
+        h, = ax_v.plot(param_values, viol[:, j], "o-", color=color, lw=IEEE.linewidth)
         viol_handles.append((h, label))
     ax_v.set_xlabel(x_label)
     ax_v.set_ylabel("Violation Fraction [%]")
     handles_v, labels_v = zip(*viol_handles)
     ax_v.legend(handles_v, labels_v, loc="upper center",
-                bbox_to_anchor=(0.5, -0.18), ncol=n_days, frameon=False)
+                bbox_to_anchor=(0.5, -0.18), ncol=legend_ncol, frameon=False)
     save_fig(fig_v, "single", "fig_sensitivity_multiday_violations.pdf")
     plt.show()
 
@@ -183,7 +217,6 @@ def sensitivity_scenarios(
     show_summary=True,
     use_actual=False,
     scale_in=1.0,
-    scale_out=1.0,
     W=None,
 ):
     """
@@ -194,7 +227,8 @@ def sensitivity_scenarios(
     
     W: fixed number of in-sample scenarios to use (only for single runs, not sweeps).
        When sweeping W_values, leave W=None to vary it dynamically.
-    scale_in, scale_out: normalization factors to apply to CONS arrays.
+    scale_in: common normalization factor (1 / in-sample mean) applied to the
+              in-sample, out-of-sample and actual CONS arrays alike.
     """
     summaries = []
     all_results = []
@@ -203,13 +237,13 @@ def sensitivity_scenarios(
         # Use actual realized data
         EAM_test = sc_master["EAM_actual"]
         IMB_test = sc_master["IMB_actual"]
-        CONS_test = sc_master["CONS_actual"] * scale_out  # Apply scaling
+        CONS_test = sc_master["CONS_actual"] * scale_in  # same factor as in-sample
         N_test_realizations = 1
     else:
         # Use out-of-sample scenarios
         EAM_test = sc_master["EAM_out"]
         IMB_test = sc_master["IMB_out"]
-        CONS_test = sc_master["CONS_out"] * scale_out  # Apply scaling
+        CONS_test = sc_master["CONS_out"] * scale_in  # same factor as in-sample
         N_test_realizations = CONS_test.shape[1]
     
     N_charge = range(CONS_test.shape[-1]) if use_actual else range(CONS_test.shape[2])
@@ -290,6 +324,7 @@ def run_sensitivity_multiday(
     plot_individual=False,
     show_summary=True,
     W=None,
+    cache_dir=None,
 ):
     """
     Sensitivity sweep over a single parameter averaged across multiple days.
@@ -301,10 +336,21 @@ def run_sensitivity_multiday(
 
     day_data : list of dicts, one per held-out day, each with keys:
         sc_master  -- pipeline output for that day
-        scale_in   -- normalization factor for in-sample CONS
-        scale_out  -- normalization factor for actual CONS
+        scale_in   -- common normalization factor (1 / in-sample mean) applied
+                      to both the in-sample and the actual CONS
         date       -- (optional) string label used in progress messages
+    cache_dir : str or None
+        If given, each (param_value, day) run is saved to
+        <cache_dir>/<param_name>_<value>_<date>.pkl (KPIs, bids and quarterly
+        energies; see _compact_record). Cached runs are loaded instead of
+        re-solved, so the figure can be redrawn with
+        load_sensitivity_multiday(...) + plot_sensitivity_multiday(...)
+        without running the model again. Delete the files to force a re-run.
+
+    Returns (df_summary, records): records are the compact per-run dicts.
     """
+    if cache_dir is not None:
+        os.makedirs(cache_dir, exist_ok=True)
     summaries = []
     all_results = []
     per_day_records = []   # per_day_records[i][j] = KPI dict for param_values[i], day j
@@ -316,7 +362,6 @@ def run_sensitivity_multiday(
         for day_idx, dd in enumerate(day_data):
             sc = dd["sc_master"]
             s_in = dd["scale_in"]
-            s_out = dd["scale_out"]
             spot_price = sc["SPOT_actual"]
 
             EAM_in = sc["EAM_in"] if W is None else sc["EAM_in"][:, :W]
@@ -327,7 +372,7 @@ def run_sensitivity_multiday(
 
             EAM_real = sc["EAM_actual"]
             IMB_real = sc["IMB_actual"]
-            CONS_real = sc["CONS_actual"] * s_out
+            CONS_real = sc["CONS_actual"] * s_in
 
             N_charge = range(CONS_real.shape[-1])
             n_omega = EAM_in.shape[1]
@@ -347,9 +392,23 @@ def run_sensitivity_multiday(
             })
 
             print(f"  Day {day_idx+1}/{len(day_data)}: {dd.get('date', '')}")
+            f = (_cache_file(cache_dir, param_name, value, dd.get("date", f"day{day_idx}"))
+                 if cache_dir is not None else None)
+            if f is not None and os.path.exists(f):
+                with open(f, "rb") as fh:
+                    rec = pickle.load(fh)
+                print(f"    loaded from cache: {f}")
+                all_results.append(rec)
+                run_data.append(rec["kpis"])
+                continue
+
             res = run_fleet_model(**args)
-            all_results.append(res)
-            run_data.append(_collect_run_stats(res, CONS_real, 0))
+            rec = _compact_record(res, CONS_real, param_name, value, dd.get("date"))
+            if f is not None:
+                with open(f, "wb") as fh:
+                    pickle.dump(rec, fh)
+            all_results.append(rec)
+            run_data.append(rec["kpis"])
 
             if plot_individual:
                 plot_results(
@@ -371,6 +430,102 @@ def run_sensitivity_multiday(
     return df_summary, all_results
 
 
+def _cache_file(cache_dir, param_name, value, date):
+    return os.path.join(cache_dir, f"{param_name}_{value}_{date}.pkl")
+
+
+def _compact_record(res, CONS_real, param_name, value, date):
+    """What is kept per (param_value, day) run: KPIs, bids, quarterly energies."""
+    kpis = _collect_run_stats(res, CONS_real, 0)
+    kpis.update({
+        "profit_act": res["profit_act_total"],
+        "profit_reb": -res["profit_reb_total"],
+        "unrecovered": res["backlog_end_window"].sum(),
+        "undeliverable": res["E_undeliv_q"].sum(),
+    })
+    return {
+        param_name: value,
+        "date": date,
+        "kpis": kpis,
+        "p_bid_q": res["p_bid_q"],
+        "lambda_bid_q": res["lambda_bid_q"],
+        "E_act_q": res["E_act_q"],
+        "E_reb_q": res["E_reb_q"],
+        "E_undeliv_q": res["E_undeliv_q"],
+        "backlog_end_window": res["backlog_end_window"],
+        "profit_net_q": res["profit_net_q"],
+    }
+
+
+def cvar(x, alpha=0.10):
+    """Conditional value at risk of profits: mean of the worst alpha share."""
+    x = np.sort(np.asarray(x))
+    n = max(1, int(np.ceil(alpha * len(x))))
+    return x[:n].mean()
+
+
+def add_in_sample_risk(cache_dir, param_name, day_data, WINDOWS, alpha=0.10):
+    """
+    For every cached (param_value, day) run, settle its committed bids against
+    each in-sample scenario of that day with the realization rules
+    (evaluate_fixed_bids) and store the resulting profit distribution and
+    risk KPIs in the cached record. No re-optimization. Records that already
+    hold "IS_profit" are skipped.
+
+    Added KPIs: IS_mean, IS_cvar (mean of the worst alpha share of scenario
+    profits), IS_p_loss (share of scenarios with negative profit), IS_unrec
+    (mean unrecovered rebound at the window ends).
+    """
+    from src.bidding_model import evaluate_fixed_bids
+    for dd in day_data:
+        sc, s_in, date = dd["sc_master"], dd["scale_in"], dd["date"]
+        files = sorted(f for f in os.listdir(cache_dir)
+                       if f.startswith(f"{param_name}_") and f.endswith(f"_{date}.pkl"))
+        for fname in files:
+            f = os.path.join(cache_dir, fname)
+            with open(f, "rb") as fh:
+                rec = pickle.load(fh)
+            if "IS_profit" in rec:
+                continue
+            prof, unrec = [], []
+            for w in range(sc["n_in"]):
+                ev = evaluate_fixed_bids(rec["p_bid_q"], rec["lambda_bid_q"], WINDOWS,
+                                         sc["EAM_in"][:, w], sc["IMB_in"][:, w],
+                                         sc["CONS_in"][:, w, :] * s_in, sc["SPOT_actual"])
+                prof.append(ev["profit_net_total"])
+                unrec.append(ev["unrecovered_total"])
+            prof, unrec = np.array(prof), np.array(unrec)
+            rec["IS_profit"] = prof
+            rec["IS_unrecovered"] = unrec
+            rec["kpis"].update({
+                "IS_mean": prof.mean(),
+                "IS_cvar": cvar(prof, alpha),
+                "IS_p_loss": (prof < 0).mean() * 100.0,
+                "IS_unrec": unrec.mean(),
+            })
+            with open(f, "wb") as fh:
+                pickle.dump(rec, fh)
+            print(f"  {fname}: IS mean {prof.mean():8.1f}  CVaR{int(alpha*100)} {rec['kpis']['IS_cvar']:8.1f}")
+
+
+def load_sensitivity_multiday(param_name, param_values, dates, cache_dir):
+    """
+    Rebuild per_day_records[i][j] (param_values[i], dates[j]) from the cache
+    written by run_sensitivity_multiday, for plotting without re-running.
+    """
+    per_day_records = []
+    for value in param_values:
+        row = []
+        for date in dates:
+            f = _cache_file(cache_dir, param_name, value, date)
+            if not os.path.exists(f):
+                raise FileNotFoundError(f"missing cached run: {f}")
+            with open(f, "rb") as fh:
+                row.append(pickle.load(fh)["kpis"])
+        per_day_records.append(row)
+    return per_day_records
+
+
 def run_sensitivity(
     param_name,
     param_values,
@@ -380,7 +535,6 @@ def run_sensitivity(
     show_summary=True,
     use_actual=False,
     scale_in=1.0,
-    scale_out=1.0,
     W=None,
 ):
     """
@@ -390,7 +544,8 @@ def run_sensitivity(
     If use_actual=True: Tests against actual realized data.
     
     W: number of in-sample scenarios to use (if None, uses all available)
-    scale_in, scale_out: normalization factors to apply to CONS arrays.
+    scale_in: common normalization factor (1 / in-sample mean) applied to the
+              in-sample, out-of-sample and actual CONS arrays alike.
     """
     summaries = []
     all_results = []
@@ -404,13 +559,13 @@ def run_sensitivity(
         # Use actual realized data
         EAM_test = sc_master["EAM_actual"]
         IMB_test = sc_master["IMB_actual"]
-        CONS_test = sc_master["CONS_actual"] * scale_out  # Apply scaling
+        CONS_test = sc_master["CONS_actual"] * scale_in  # same factor as in-sample
         N_test_realizations = 1
     else:
         # Use out-of-sample scenarios
         EAM_test = sc_master["EAM_out"]
         IMB_test = sc_master["IMB_out"]
-        CONS_test = sc_master["CONS_out"] * scale_out  # Apply scaling
+        CONS_test = sc_master["CONS_out"] * scale_in  # same factor as in-sample
         N_test_realizations = EAM_test.shape[1]
 
     n_omega = EAM_in.shape[1]
