@@ -41,6 +41,170 @@ QH = 0.25           # quarter-hour, in hours (MWh = MW * QH)
 LOOKBACK_Q = 12     # quarters in the 3-hour power-cap look-back
 
 
+# =========================================================================
+# Realization (simulation of fixed bids; no optimization)
+# =========================================================================
+def realize_quarter_step(q, backlog, p_bid, lambda_bid, prices_s, P_real):
+    """
+    Realize quarter q for a FIXED committed bid (p_bid, lambda_bid) and update
+    the per-charger rebound backlog. Implements the realization-step equations:
+    activation indicator X_s, delivery cap, power cap and headroom, proportional
+    rebound and activation allocation, and the backlog recursion.
+
+    Parameters
+    ----------
+    q : int
+        Quarter index.
+    backlog : np.ndarray, shape (|C|,)
+        Per-charger backlog at the start of the quarter [MWh].
+    p_bid, lambda_bid : float
+        Committed capacity [MW] and price bid [EUR/MWh] for quarter q.
+    prices_s : np.ndarray, shape (SEC_PER_Q,)
+        Realized second-resolution EAM price in quarter q.
+    P_real : np.ndarray, shape (N_Q, |C|)
+        Realized per-charger baseline power [MW] for the whole day.
+
+    Returns
+    -------
+    dict with the updated backlog and the quarter's realized quantities.
+    """
+    # --- Baseline power this quarter (MW) ---
+    P_now = P_real[q, :].copy()
+    P_tot = P_now.sum()
+
+    # --- Power cap over the 3-hour look-back (peak baseline power) ---
+    q_lo = max(0, q - LOOKBACK_Q)
+    P_cap_c = P_real[q_lo:q + 1].max(axis=0)            # per charger
+    P_cap_agg = P_real[q_lo:q + 1].sum(axis=1).max()    # fleet level
+
+    # --- Rebound headroom H = cap - baseline ---
+    H_c = np.maximum(P_cap_c - P_now, 0.0)
+    H_agg = max(P_cap_agg - P_tot, 0.0)
+
+    # --- Rebound: each charger recovers backlog up to its headroom ---
+    B_MW = backlog / QH                       # backlog as power-equivalent
+    P_reb_c = np.minimum(H_c, B_MW)
+    if P_reb_c.sum() > H_agg:                 # scale to fleet headroom
+        P_reb_c *= H_agg / P_reb_c.sum()
+    P_after_reb = P_now + P_reb_c
+
+    # --- Activation: trigger when realized EAM price reaches the bid ---
+    X_s = ((prices_s >= lambda_bid) & (prices_s > 0)).astype(float)
+
+    # --- Delivery cap: the fleet cannot curtail more than it draws ---
+    # Activated power is limited to baseline + rebound, so the net charging
+    # power (eq. 8b) is never negative. Only delivered energy is booked
+    # and paid; undelivered activation carries no penalty.
+    p_deliv = min(p_bid, P_after_reb.sum())       # MW per activated second
+    E_act = (p_deliv * X_s / 3600.0).sum()        # MWh over the quarter
+    E_undeliv = ((p_bid - p_deliv) * X_s / 3600.0).sum()  # requested, not delivered
+    P_act = E_act / QH                            # quarter-average power
+
+    # --- Allocate activation across chargers (proportional to load) ---
+    if P_after_reb.sum() > 1e-12:
+        P_act_c = P_act * P_after_reb / P_after_reb.sum()
+    else:
+        P_act_c = np.zeros_like(P_now)            # p_deliv = 0 -> P_act = 0
+
+    # --- Convert to energy and update backlog ---
+    E_reb_c = QH * P_reb_c
+    E_act_c = QH * P_act_c
+    backlog = backlog + E_act_c - E_reb_c
+
+    return {
+        "backlog": backlog,
+        "E_act": E_act,
+        "E_reb": E_reb_c.sum(),
+        "E_undeliv": E_undeliv,
+        "E_act_c": E_act_c,
+        "E_reb_c": E_reb_c,
+        "X_s": X_s,
+        "p_deliv": p_deliv,
+    }
+
+
+def profit_breakdown(e_act_sec, EAM_real, spot_price, E_act_q, E_reb_q, IMB_real):
+    """
+    Realized profit breakdown (activation side, rebound side, net), per quarter.
+    Rebound is settled as imbalance only where it exceeds activation in the
+    same quarter.
+    """
+    # --- Activation side ---
+    # aFRR revenue: activated energy settled at the realized EAM price.
+    aFRR_revenue_q = (e_act_sec * EAM_real).reshape(N_Q, SEC_PER_Q).sum(axis=1)
+    # Day-ahead opportunity cost of the energy not consumed.
+    spot_cost_q = spot_price * E_act_q
+    profit_act_q = aFRR_revenue_q - spot_cost_q
+
+    # --- Rebound side ---
+    # Imbalance energy = rebound in excess of activation in the same quarter.
+    E_imb_q = np.maximum(E_reb_q - E_act_q, 0.0)
+    imbalance_cost_q = E_imb_q * IMB_real          # settled at imbalance price
+    spot_gain_q = E_imb_q * spot_price             # paid by retailer at spot
+    profit_reb_q = imbalance_cost_q - spot_gain_q  # net rebound cost
+
+    return {
+        "aFRR_revenue_q": aFRR_revenue_q,
+        "spot_cost_q": spot_cost_q,
+        "profit_act_q": profit_act_q,
+        "E_imb_q": E_imb_q,
+        "imbalance_cost_q": imbalance_cost_q,
+        "spot_gain_q": spot_gain_q,
+        "profit_reb_q": profit_reb_q,
+        "profit_net_q": profit_act_q - profit_reb_q,
+    }
+
+
+def evaluate_fixed_bids(p_bid_q, lambda_bid_q, WINDOWS, EAM_s, IMB_q, P_c, spot_price):
+    """
+    Simulate a fixed set of committed bids on one (realized or scenario) day
+    with the realization rules, and return the profit and violation KPIs.
+
+    Used for the in-sample evaluation: the bids committed on the target day are
+    replayed on each in-sample (price, consumption) pair.
+
+    Parameters
+    ----------
+    p_bid_q, lambda_bid_q : np.ndarray, shape (N_Q,)
+    WINDOWS : list[list[int]]
+    EAM_s : np.ndarray, shape (N_Q * SEC_PER_Q,)   second-resolution EAM price
+    IMB_q : np.ndarray, shape (N_Q,)               imbalance price
+    P_c : np.ndarray, shape (N_Q, |C|)             per-charger baseline [MW]
+    spot_price : np.ndarray, shape (N_Q,)
+    """
+    P_c = np.asarray(P_c)
+    B = np.zeros(P_c.shape[1])
+    E_act_q = np.zeros(N_Q)
+    E_reb_q = np.zeros(N_Q)
+    E_undeliv_q = np.zeros(N_Q)
+    e_act_sec = np.zeros(N_Q * SEC_PER_Q)
+    backlog_end_window = np.zeros(len(WINDOWS))
+
+    for win_id, Q_win in enumerate(WINDOWS):
+        for q in Q_win:
+            s0, s1 = q * SEC_PER_Q, (q + 1) * SEC_PER_Q
+            r = realize_quarter_step(q, B, p_bid_q[q], lambda_bid_q[q],
+                                     EAM_s[s0:s1], P_c)
+            B = r["backlog"]
+            E_act_q[q] = r["E_act"]
+            E_reb_q[q] = r["E_reb"]
+            E_undeliv_q[q] = r["E_undeliv"]
+            e_act_sec[s0:s1] = r["p_deliv"] * r["X_s"] / 3600.0
+        backlog_end_window[win_id] = B.sum()
+
+    pb = profit_breakdown(e_act_sec, EAM_s, spot_price, E_act_q, E_reb_q, IMB_q)
+    return {
+        "profit_net_total": pb["profit_net_q"].sum(),
+        "profit_act_total": pb["profit_act_q"].sum(),
+        "profit_reb_total": pb["profit_reb_q"].sum(),
+        "E_act_total": E_act_q.sum(),
+        "E_reb_total": E_reb_q.sum(),
+        "E_undeliv_total": E_undeliv_q.sum(),
+        "backlog_end_window": backlog_end_window,
+        "unrecovered_total": backlog_end_window.sum(),
+    }
+
+
 def run_fleet_model(
     fee,
     spot_price,
@@ -63,6 +227,9 @@ def run_fleet_model(
     sigma=1e5,
     time_limit=120,
     compute_profit=True,
+    rebound_aware=True,
+    verbose=True,
+    threads=None,
 ):
     """
     Run the receding-horizon bidding model over all flexibility windows.
@@ -115,6 +282,16 @@ def run_fleet_model(
         Per-solve Gurobi time limit [s].
     compute_profit : bool, optional
         If True, compute the realized profit breakdown.
+    rebound_aware : bool, optional
+        If False, the optimization ignores rebound: no rebound variables,
+        rebound cost, energy balance (eq:c7) / slack, and no imbalance-price
+        floor (eq:c2). The realization is unchanged, so rebound still occurs
+        and is settled. Used as the "no-rebound" benchmark.
+    verbose : bool, optional
+        If False, suppress the per-step printout.
+    threads : int, optional
+        Gurobi thread limit per solve (None = Gurobi default, all cores).
+        Affects speed only, not the optimal solution.
 
     Returns
     -------
@@ -153,6 +330,7 @@ def run_fleet_model(
 
     E_act_q = np.zeros(N_Q)            # realized activation energy [MWh]
     E_reb_q = np.zeros(N_Q)            # realized rebound energy    [MWh]
+    E_undeliv_q = np.zeros(N_Q)        # activation requested but not deliverable [MWh]
     E_act_hat_q = np.zeros(N_Q)        # expected activation energy [MWh]
     E_reb_hat_q = np.zeros(N_Q)        # expected rebound energy    [MWh]
 
@@ -173,61 +351,25 @@ def run_fleet_model(
     # =====================================================================
     def realize_quarter(q, backlog):
         """
-        Realize quarter q against the out-of-sample scenario and update the
-        per-charger backlog. Implements the realization-step equations:
-        activation indicator X_s, power cap and headroom, proportional
-        rebound and activation allocation, and the backlog recursion.
+        Realize quarter q against the realized day (simulation of the fixed
+        committed bid, see realize_quarter_step) and store the outputs.
         """
         s0 = q * SEC_PER_Q
         s1 = (q + 1) * SEC_PER_Q
-        prices = EAM_real[s0:s1]  # second-resolution EAM price for this quarter
-
-        # --- Baseline power this quarter (MW) ---
-        P_now = P_real[q, :].copy()
-        P_tot = P_now.sum()
-
-        # --- Power cap over the 3-hour look-back (peak baseline power) ---
-        q_lo = max(0, q - LOOKBACK_Q)
-        P_cap_c = P_real[q_lo:q + 1].max(axis=0)            # per charger
-        P_cap_agg = P_real[q_lo:q + 1].sum(axis=1).max()    # fleet level
-
-        # --- Rebound headroom H = cap - baseline ---
-        H_c = np.maximum(P_cap_c - P_now, 0.0)
-        H_agg = max(P_cap_agg - P_tot, 0.0)
-
-        # --- Rebound: each charger recovers backlog up to its headroom ---
-        B_MW = backlog / QH                       # backlog as power-equivalent
-        P_reb_c = np.minimum(H_c, B_MW)
-        if P_reb_c.sum() > H_agg:                 # scale to fleet headroom
-            P_reb_c *= H_agg / P_reb_c.sum()
-        P_after_reb = P_now + P_reb_c
-
-        # --- Activation: trigger when realized EAM price reaches the bid ---
-        X_s = ((prices >= lambda_bid_q[q]) & (prices > 0)).astype(float)
-        E_act = (p_bid_q[q] * X_s / 3600.0).sum()   # MWh over the quarter
-        P_act = E_act / QH                          # quarter-average power
-
-        # --- Allocate activation across chargers (proportional to load) ---
-        if P_after_reb.sum() > 1e-12:
-            P_act_c = P_act * P_after_reb / P_after_reb.sum()
-        else:
-            P_act_c = np.zeros_like(P_now)
-
-        # --- Convert to energy and update backlog ---
-        E_reb_c = QH * P_reb_c
-        E_act_c = QH * P_act_c
-        backlog = backlog + E_act_c - E_reb_c
+        r = realize_quarter_step(q, backlog, p_bid_q[q], lambda_bid_q[q],
+                                 EAM_real[s0:s1], P_real)
 
         # --- Store realization outputs ---
-        e_act_charger[q] = E_act_c
-        e_reb_charger[q] = E_reb_c
-        E_act_q[q] = E_act
-        E_reb_q[q] = E_reb_c.sum()
-        X_sec[s0:s1] = X_s
-        e_act_sec[s0:s1] = p_bid_q[q] * X_s / 3600.0
-        p_act_sec[s0:s1] = p_bid_q[q] * X_s
+        e_act_charger[q] = r["E_act_c"]
+        e_reb_charger[q] = r["E_reb_c"]
+        E_act_q[q] = r["E_act"]
+        E_reb_q[q] = r["E_reb"]
+        E_undeliv_q[q] = r["E_undeliv"]
+        X_sec[s0:s1] = r["X_s"]
+        e_act_sec[s0:s1] = r["p_deliv"] * r["X_s"] / 3600.0   # delivered (paid) energy
+        p_act_sec[s0:s1] = r["p_deliv"] * r["X_s"]
 
-        return backlog
+        return r["backlog"]
 
     # =====================================================================
     # Rolling horizon over all flexibility windows
@@ -235,8 +377,9 @@ def run_fleet_model(
     total_start = time.time()
 
     for win_id, Q_win in enumerate(WINDOWS):
-        print(f"\n=== Window {win_id + 1}/{len(WINDOWS)}: "
-              f"quarters {Q_win[0]}..{Q_win[-1]} ===")
+        if verbose:
+            print(f"\n=== Window {win_id + 1}/{len(WINDOWS)}: "
+                  f"quarters {Q_win[0]}..{Q_win[-1]} ===")
         # Realized window-total energy carried across solves within the window.
         E_act_real = 0.0
         E_reb_real = 0.0
@@ -252,7 +395,7 @@ def run_fleet_model(
             # Available rebound energy cap E_reb_bar_q_omega, derived from the
             # baseline and the peak power over the preceding look-back.
             E_reb_bar = {}
-            for w in Omega:
+            for w in (Omega if rebound_aware else ()):
                 for q in Q_win:
                     q_lo = max(0, q - LOOKBACK_Q)
                     past = consumption_scenarios[q_lo:q, w]
@@ -267,6 +410,8 @@ def run_fleet_model(
             m.Params.OutputFlag = 0
             m.Params.TimeLimit = time_limit
             m.Params.DualReductions = 0
+            if threads is not None:
+                m.Params.Threads = threads
 
             # Decision variables over Q_solve.
             p_bid = m.addVars(Q_solve, lb=0.0, name="p_bid")                # MW
@@ -275,32 +420,41 @@ def run_fleet_model(
                           vtype=GRB.BINARY, name="x")                       # trigger
             e_act = m.addVars([(q, w) for q in Q_solve for w in Omega],
                               lb=0.0, name="e_act")                         # MWh
-            e_reb = m.addVars([(q, w) for q in Q_solve for w in Omega],
-                              lb=0.0, name="e_reb")                         # MWh
-            s = m.addVars(Omega, lb=0.0, name="s")                          # MWh slack
+            if rebound_aware:
+                e_reb = m.addVars([(q, w) for q in Q_solve for w in Omega],
+                                  lb=0.0, name="e_reb")                     # MWh
+                s = m.addVars(Omega, lb=0.0, name="s")                      # MWh slack
+
+            # McCormick auxiliary y = p_bid * x (lb = 0 is the 4th envelope).
+            # P_ub[q] is the tightest upper bound on p_bid implied by (eq:c1).
+            P_ub = {q: max(0.0, alpha * float(np.min(consumption_scenarios[q, :])))
+                    for q in Q_solve}
+            y = m.addVars([(q, w) for q in Q_solve for w in Omega],
+                          lb=0.0, name="y")                                 # MW
 
             # Objective: expected activation revenue net of rebound cost and
             # slack penalty (eq:obj). Spreads are taken against the spot price.
-            m.setObjective(
-                (1.0 / n_omega) * gp.quicksum(
-                    gp.quicksum(
-                        e_act[q, w] * (EAM_scenarios_q[q, w] - spot_price[q])
-                        for q in Q_solve)
-                    - gp.quicksum(
-                        e_reb[q, w] * (min_imbalance_scenarios[q, w] - spot_price[q])
-                        for q in Q_solve)
-                    - sigma * s[w]
-                    for w in Omega
-                ),
-                GRB.MAXIMIZE,
-            )
+            # Without rebound awareness only the activation spread remains.
+            act_term = gp.quicksum(
+                e_act[q, w] * (EAM_scenarios_q[q, w] - spot_price[q])
+                for q in Q_solve for w in Omega)
+            if rebound_aware:
+                reb_term = gp.quicksum(
+                    e_reb[q, w] * (min_imbalance_scenarios[q, w] - spot_price[q])
+                    for q in Q_solve for w in Omega)
+                slack_term = sigma * gp.quicksum(s[w] for w in Omega)
+                m.setObjective((1.0 / n_omega) * (act_term - reb_term - slack_term),
+                               GRB.MAXIMIZE)
+            else:
+                m.setObjective((1.0 / n_omega) * act_term, GRB.MAXIMIZE)
 
             for q in Q_solve:
                 # (eq:c2) Price-bid floor: cover day-ahead opportunity cost plus
                 # the theta-percentile expected rebound (imbalance) cost.
-                m.addConstr(
-                    lambda_bid[q] >= spot_price[q] + imb_floor + fee,
-                    name=f"price_floor[{q}]")
+                if rebound_aware:
+                    m.addConstr(
+                        lambda_bid[q] >= imb_floor + fee,
+                        name=f"price_floor[{q}]")
 
                 for w in Omega:
                     # (eq:c1) Capacity capped at a share alpha of baseline.
@@ -313,15 +467,26 @@ def run_fleet_model(
                     m.addConstr(-M * (1 - x[q, w]) <= diff, name=f"trig_lo[{q},{w}]")
                     m.addConstr(M * x[q, w] >= diff, name=f"trig_hi[{q},{w}]")
 
-                    # (eq:c5) When triggered, deliver one quarter-hour of the bid.
-                    m.addConstr(
-                        e_act[q, w] == p_bid[q] * QH * x[q, w],
-                        name=f"act[{q},{w}]")
+                    # (eq:c5) When triggered, deliver one quarter-hour of the bid:
+                    # e_act = QH * p_bid * x. The bilinear product y = p_bid * x
+                    # (continuous x binary) is linearized exactly with McCormick
+                    # envelopes, using the bound 0 <= p_bid <= P_ub[q] from (eq:c1):
+                    #   x = 0  ->  y = 0
+                    #   x = 1  ->  y = p_bid
+                    m.addConstr(y[q, w] <= P_ub[q] * x[q, w],
+                                name=f"mc1[{q},{w}]")
+                    m.addConstr(y[q, w] <= p_bid[q],
+                                name=f"mc2[{q},{w}]")
+                    m.addConstr(y[q, w] >= p_bid[q] - P_ub[q] * (1 - x[q, w]),
+                                name=f"mc3[{q},{w}]")
+                    m.addConstr(e_act[q, w] == QH * y[q, w],
+                                name=f"act[{q},{w}]")
 
                     # (eq:c6) Rebound capped by available rebound energy.
-                    m.addConstr(
-                        e_reb[q, w] <= QH * E_reb_bar[(q, w)],
-                        name=f"reb_cap[{q},{w}]")
+                    if rebound_aware:
+                        m.addConstr(
+                            e_reb[q, w] <= QH * E_reb_bar[(q, w)],
+                            name=f"reb_cap[{q},{w}]")
 
             # Expected energies from the two committed-but-unrealized quarters
             # Q_prev2(q_k) = {q_k - 2, q_k - 1} that lie inside this window.
@@ -337,7 +502,7 @@ def run_fleet_model(
             # total sums the realized energy over Q_real, the expected energy
             # over Q_prev2, and the scheduled energy over the full Q_solve, so
             # all activated energy is recovered before the window ends.
-            for w in Omega:
+            for w in (Omega if rebound_aware else ()):
                 m.addConstr(
                     E_reb_real + E_reb_prev2
                     + gp.quicksum(e_reb[q, w] for q in Q_solve)
@@ -357,10 +522,12 @@ def run_fleet_model(
                 lambda_bid_q[q_k] = lambda_bid[q_k].X
                 # (eq:Eexp / eq:Erebexp) Expected energies = scenario averages.
                 E_act_hat_q[q_k] = (1.0 / n_omega) * sum(e_act[q_k, w].X for w in Omega)
-                E_reb_hat_q[q_k] = (1.0 / n_omega) * sum(e_reb[q_k, w].X for w in Omega)
-                print(f"  step q={q_k:2d} | committed p_bid={p_bid_q[q_k]:7.3f} MW, "
-                      f"lambda_bid={lambda_bid_q[q_k]:8.2f} EUR/MWh, "
-                      f"E_act_hat={E_act_hat_q[q_k]:.4f} MWh")
+                if rebound_aware:
+                    E_reb_hat_q[q_k] = (1.0 / n_omega) * sum(e_reb[q_k, w].X for w in Omega)
+                if verbose:
+                    print(f"  step q={q_k:2d} | committed p_bid={p_bid_q[q_k]:7.3f} MW, "
+                          f"lambda_bid={lambda_bid_q[q_k]:8.2f} EUR/MWh, "
+                          f"E_act_hat={E_act_hat_q[q_k]:.4f} MWh")
             else:
                 print(f"  step q={q_k:2d} | solve status {m.status}")
 
@@ -387,19 +554,14 @@ def run_fleet_model(
     # Out-of-sample profit breakdown (realized scenario omega_real)
     # =====================================================================
     if compute_profit:
-        # --- Activation side ---
-        # aFRR revenue: activated energy settled at the realized EAM price.
-        aFRR_revenue_q = (e_act_sec * EAM_real).reshape(N_Q, SEC_PER_Q).sum(axis=1)
-        # Day-ahead opportunity cost of the energy not consumed.
-        spot_cost_q = spot_price * E_act_q
-        profit_act_q = aFRR_revenue_q - spot_cost_q
-
-        # --- Rebound side ---
-        # Imbalance energy = rebound in excess of activation in the same quarter.
-        E_imb_q = np.maximum(E_reb_q - E_act_q, 0.0)
-        imbalance_cost_q = E_imb_q * IMB_real          # settled at imbalance price
-        spot_gain_q = E_imb_q * spot_price             # paid by retailer at spot
-        profit_reb_q = imbalance_cost_q - spot_gain_q  # net rebound cost
+        pb = profit_breakdown(e_act_sec, EAM_real, spot_price, E_act_q, E_reb_q, IMB_real)
+        aFRR_revenue_q = pb["aFRR_revenue_q"]
+        spot_cost_q = pb["spot_cost_q"]
+        profit_act_q = pb["profit_act_q"]
+        E_imb_q = pb["E_imb_q"]
+        imbalance_cost_q = pb["imbalance_cost_q"]
+        spot_gain_q = pb["spot_gain_q"]
+        profit_reb_q = pb["profit_reb_q"]
 
         # --- Totals ---
         aFRR_revenue_total = aFRR_revenue_q.sum()
@@ -451,6 +613,7 @@ def run_fleet_model(
         "E_reb_q": E_reb_q,
         "E_act_hat_q": E_act_hat_q,
         "E_reb_hat_q": E_reb_hat_q,
+        "E_undeliv_q": E_undeliv_q,
         # Per-charger realized allocation.
         "e_act_charger": e_act_charger,
         "e_reb_charger": e_reb_charger,
